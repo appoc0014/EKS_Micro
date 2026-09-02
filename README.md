@@ -1,108 +1,135 @@
-# 🏠 Home Lab — Kubernetes & GitOps Projects
+# EKS_Micro — AWS EKS Infrastructure via Terraform
 
-This repository contains a collection of DevOps-focused projects built to demonstrate modern infrastructure and application deployment practices using Kubernetes, Helm, and GitOps.
+A modular Terraform configuration that provisions a working Amazon EKS environment on AWS — VPC, remote state storage, EKS control plane, and an auto-scaling managed node group — using a reusable `modules/` + `environments/<env>` layout.
 
-The work here started with raw Kubernetes manifests and evolved into a scalable, maintainable approach using Helm charts and Flux-driven GitOps workflows — mirroring the kind of progression you'd see in a real engineering environment.
-
----
-
-## 📌 What This Repo Covers
-
-- Packaging applications with Helm
-- Managing deployments with Flux CD
-- Implementing GitOps workflows for continuous delivery
-- Securing secrets using SOPS + Age encryption
-- Deploying both stateful and stateless applications on Kubernetes
-- Full observability with Prometheus and Grafana
-- Automated TLS certificates via cert-manager and Let's Encrypt
-- End-to-end CI/CD pipeline with GitHub Actions
-- Building a structured, multi-project repository layout
+> **Status: Infrastructure foundation complete, workloads in progress.** `terraform apply` in `environments/dev` currently provisions a real VPC, S3 bucket, and EKS cluster with a managed node group. Microservice deployment, autoscaling policies at the pod level, observability, and CI/CD are the next milestones (see Roadmap).
 
 ---
 
-## 📈 What It Demonstrates
+## What's Actually Deployed
 
-This repo reflects a real-world progression from traditional sysadmin practices into modern DevOps workflows:
-
-- Migrating applications from raw YAML to Helm-managed deployments
-- Designing reusable and configurable Helm charts
-- Debugging and resolving Flux reconciliation and Helm templating issues
-- Managing Kubernetes resources through declarative, Git-based automation
-- Applying best practices for namespace management, configuration, and security
-- Instrumenting infrastructure with Prometheus ServiceMonitors and custom Grafana dashboards
-- Issuing and auto-renewing TLS certificates using DNS-01 challenge via Cloudflare
-- Automating Docker image builds and cluster deployments via GitHub Actions
+- **VPC** (`terraform-aws-modules/vpc/aws`): 1 VPC across 2 AZs (`us-west-1a`, `us-west-1c`), 2 public + 2 private subnets, single NAT gateway, DNS hostnames/support enabled, subnets auto-tagged for ELB/internal-ELB discovery (`kubernetes.io/role/elb`, `kubernetes.io/role/internal-elb`).
+- **S3 bucket** (`terraform-aws-modules/s3-bucket/aws`): versioned, `BucketOwnerEnforced` ownership — backing Terraform remote state.
+- **EKS cluster** (custom `modules/eks`): `dev-eks-cluster` running Kubernetes 1.31, deployed into the VPC's private subnets, with both public and private API endpoint access enabled. Cluster access uses the current EKS **access-entry / API authentication mode** (`bootstrap_cluster_creator_admin_permissions`) rather than the legacy `aws-auth` ConfigMap pattern.
+- **Managed node group**: `general-purpose`, `t3.medium`, on-demand capacity, autoscaling between 1–3 nodes (desired 2).
+- **IAM**: dedicated cluster role (`AmazonEKSClusterPolicy`) and node role (`AmazonEKSWorkerNodePolicy`, `AmazonEKS_CNI_Policy`, `AmazonEC2ContainerRegistryReadOnly`), scoped per-resource rather than reused/broad roles.
+- **Remote state**: S3 backend with native S3 state locking (`use_lockfile`), no DynamoDB lock table required.
 
 ---
 
-## 🛠 Technologies Used
+## Repository Structure
+
+```
+EKS_Micro/
+├── backend/                  # Remote state backend config (S3)
+│   ├── main.tf
+│   └── variables.tf
+├── modules/
+│   ├── vpc/                   # Wraps terraform-aws-modules/vpc/aws
+│   ├── s3/                    # Wraps terraform-aws-modules/s3-bucket/aws
+│   ├── eks/                   # Custom: EKS cluster + node group + IAM roles
+│   └── iam/                   # Standalone IAM module (not currently wired in — see note below)
+├── environments/
+│   └── dev/
+│       ├── main.tf            # Wires vpc, s3, and eks modules together
+│       ├── variables.tf
+│       ├── terraform.tfvars   # Actual dev values (CIDR ranges, instance types, sizing)
+│       ├── providers.tf       # AWS provider, region us-west-1
+│       └── outputs.tf
+└── README.md
+```
+
+---
+
+## Architecture
+
+```
+                         AWS (us-west-1)
+   ┌───────────────────────────────────────────────────────┐
+   │                        VPC (10.0.0.0/16)                │
+   │                                                          │
+   │   AZ: us-west-1a                 AZ: us-west-1c          │
+   │  ┌────────────────┐            ┌────────────────┐       │
+   │  │ Public Subnet   │            │ Public Subnet   │       │
+   │  │ 10.0.1.0/24     │            │ 10.0.2.0/24     │       │
+   │  │  (NAT Gateway)  │            │                 │       │
+   │  └────────────────┘            └────────────────┘       │
+   │  ┌────────────────┐            ┌────────────────┐       │
+   │  │ Private Subnet  │            │ Private Subnet  │       │
+   │  │ 10.0.3.0/24     │            │ 10.0.4.0/24     │       │
+   │  │                 │            │                 │       │
+   │  │  ┌───────────────────────────────────┐          │       │
+   │  │  │   EKS Managed Node Group           │          │       │
+   │  │  │   general-purpose · t3.medium      │          │       │
+   │  │  │   ON_DEMAND · min 1 / max 3 / des 2│          │       │
+   │  │  └───────────────────────────────────┘          │       │
+   │  └────────────────┘            └────────────────┘       │
+   │                                                          │
+   │            EKS Control Plane — dev-eks-cluster           │
+   │            Kubernetes 1.31 · API auth mode                │
+   └───────────────────────────────────────────────────────┘
+
+   Terraform state → S3 bucket (versioned, BucketOwnerEnforced) + native S3 lock
+```
+
+---
+
+## Getting Started
+
+```bash
+git clone https://github.com/appoc0014/EKS_Micro.git
+cd EKS_Micro/environments/dev
+
+terraform init
+terraform plan
+terraform apply
+```
+
+> Requires: Terraform ~> AWS provider 6.0, AWS CLI credentials with permissions to create VPC/EKS/IAM/S3 resources.
+
+**Note:** `terraform init` will currently fail against the `backend/` config as-written — the backend block references `var.bucket_name`/`var.region`, which Terraform backend blocks can't resolve. Until that's fixed, either hardcode the bucket/region in `backend/main.tf` or supply them via `terraform init -backend-config="bucket=<name>" -backend-config="region=<region>"`.
+
+After apply, connect `kubectl`:
+
+```bash
+aws eks update-kubeconfig --name dev-eks-cluster --region us-west-1
+```
+
+---
+
+## Technologies Used
 
 | Tool | Purpose |
 |---|---|
-| Kubernetes (k3s) | Container orchestration on self-hosted hardware |
-| Helm | Application packaging and templating |
-| Flux CD | GitOps continuous delivery |
-| SOPS + Age | Secrets encryption at rest in Git |
-| Docker | Containerization |
-| Traefik | Ingress controller and routing |
-| PostgreSQL | Relational database for stateful workloads |
-| Cloudflare | DNS management and secure tunnel access |
-| cert-manager | Automated TLS certificate lifecycle management |
-| Let's Encrypt | Free trusted TLS certificates |
-| Prometheus | Metrics collection and alerting |
-| Grafana | Observability dashboards |
-| GitHub Actions | CI/CD pipeline for automated image builds |
+| Terraform (AWS provider ~> 6.0) | Infrastructure as Code |
+| `terraform-aws-modules/vpc/aws` | VPC, subnets, NAT, routing |
+| `terraform-aws-modules/s3-bucket/aws` | S3 bucket for remote state |
+| Amazon EKS (custom module) | Managed Kubernetes control plane, API auth mode |
+| EKS Managed Node Group | Auto-scaling EC2 worker capacity |
+| AWS IAM | Least-privilege cluster and node roles |
+| S3 native locking | Terraform state storage + locking (no DynamoDB) |
 
 ---
 
-## 📁 Projects
+## Cost Awareness
 
-| Project | Description |
-|---|---|
-| [`game/`](./Helm/game) | Tic-Tac-Toe web app with PostgreSQL backend, Prometheus metrics, and TLS — deployed via Helm and Flux. Live at [https://game.marcodevops.org](https://game.marcodevops.org) |
-| [`singlepod/`](./Helm/singlepod) | Single nginx container serving a custom HTML page via ConfigMap volume mount, deployed with Helm |
-| [`bookshelf/`](./apps/base/bookshelf) | Audiobookshelf self-hosted audiobook server with Cloudflare Tunnel ingress, managed via Kustomize |
+Every setting in `terraform.tfvars` is chosen to keep this cheap to run as a demo environment: single NAT gateway (not one per AZ), `t3.medium` on-demand nodes, small 1–3 node autoscaling range. Still provisions billable resources (EKS control plane hourly cost, EC2, NAT Gateway) — run `terraform destroy` when not actively demoing.
 
 ---
 
-## 🔄 CI/CD Pipeline
+## Roadmap
 
-The Tic-Tac-Toe app uses a fully automated GitOps pipeline:
-
-```
-Code push to tictactoe-web repo
-        ↓
-GitHub Actions builds Docker image
-        ↓
-Image pushed to Docker Hub with commit SHA tag
-        ↓
-Workflow updates image tag in this repo (values.yaml)
-        ↓
-Flux CD detects change and deploys to k3s cluster
-```
-
-App repo: [tictactoe-web](https://github.com/appoc0014/tictactoe-web)
+- [x] VPC, S3 remote state, EKS cluster, managed node group provisioned via `terraform apply`
+- [ ] Fix backend variable interpolation (`backend/main.tf`)
+- [ ] Wire up or remove unused `modules/iam`
+- [ ] Deploy first containerized microservice + pod-level autoscaling (HPA)
+- [ ] Add observability (Prometheus/Grafana or CloudWatch Container Insights)
+- [ ] EKS add-ons (CoreDNS, kube-proxy, VPC CNI managed add-on versions)
+- [ ] GitHub Actions CI/CD for `plan`/`apply`
+- [ ] Document teardown / cost controls in more detail
 
 ---
 
-## 📊 Observability
+## Related Projects
 
-The cluster runs a full Prometheus + Grafana monitoring stack with:
-
-- Kubernetes cluster metrics (nodes, pods, namespaces)
-- Traefik ingress request metrics via ServiceMonitor
-- PostgreSQL connection and database metrics via postgres-exporter sidecar
-- Custom Grafana dashboard for the game app showing memory, CPU, DB connections, and DB size
-
----
-
-## 🔐 Security
-
-- All secrets encrypted at rest using SOPS + Age before committing to Git
-- Flux CD handles automatic decryption at deploy time
-- TLS certificates issued by Let's Encrypt via cert-manager DNS-01 challenge
-- Cloudflare API token scoped to DNS zone only
-
----
-
-*Self-hosted on a k3s home lab cluster running on bare metal.*
+- [`k3s home lab`](#) — self-hosted Kubernetes cluster using FluxCD, Helm, and GitOps workflows; this project extends that experience onto native AWS infrastructure.
